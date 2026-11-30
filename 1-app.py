@@ -1,0 +1,292 @@
+# -*- coding: utf-8 -*-
+"""Personal scheduler (Telethon, own account). Targets: own channel(s), groups he admins, small private groups
+he is a member of, added manually. Panel = Saved Messages. No auto-join, no retries on errors."""
+import os, re, sqlite3, asyncio, logging, time
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+from telethon import TelegramClient, events
+from telethon.sessions import StringSession
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("sched")
+API_ID, API_HASH = int(os.environ.get("API_ID", "0")), os.environ.get("API_HASH", "")
+SESSION = os.environ.get("SESSION", "")
+CHANNEL = os.environ.get("CHANNEL", "")
+TZ = ZoneInfo(os.environ.get("TIMEZONE", "Asia/Baghdad"))
+DB = os.environ.get("DB_PATH", "data.db")
+MAX_PER_DAY = int(os.environ.get("MAX_PER_DAY", "20"))   # default (own channel) daily cap
+MIN_GAP = int(os.environ.get("MIN_GAP_SECONDS", "30"))
+MAX_TARGETS = 10
+PREFIX = "#post"
+
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
+
+
+class DB_:
+    """Tiny wrapper: SQLite file by default, Postgres when DATABASE_URL is set."""
+    def __init__(self):
+        self.pg = DATABASE_URL.startswith("postgres")
+        if self.pg:
+            import psycopg2, psycopg2.extras
+            self.psy = psycopg2
+            self.conn = psycopg2.connect(DATABASE_URL.replace("postgres://", "postgresql://", 1))
+            self.conn.autocommit = True
+        else:
+            self.conn = sqlite3.connect(DB)
+            self.conn.row_factory = sqlite3.Row
+
+    def execute(self, sql, params=()):
+        if self.pg:
+            sql = sql.replace("?", "%s").replace("INSERT OR REPLACE INTO settings VALUES(%s,%s)",
+                  "INSERT INTO settings VALUES(%s,%s) ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v")
+            import psycopg2.extras
+            for _ in range(2):
+                try:
+                    cur = self.conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+                    cur.execute(sql, params)
+                    return cur
+                except (self.psy.OperationalError, self.psy.InterfaceError):
+                    self.conn = self.psy.connect(DATABASE_URL.replace("postgres://", "postgresql://", 1))
+                    self.conn.autocommit = True
+            raise
+        return self.conn.execute(sql, params)
+
+    def insert_id(self, sql, params=()):
+        if self.pg:
+            return self.execute(sql.replace("?", "%s") + " RETURNING id", params).fetchone()["id"]
+        return self.conn.execute(sql, params).lastrowid
+
+    def commit(self):
+        if not self.pg: self.conn.commit()
+
+    def script(self, text):
+        for stmt in [x for x in text.split(";") if x.strip()]:
+            if self.pg:
+                stmt = stmt.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY").replace("ts INTEGER", "ts BIGINT")
+            self.execute(stmt)
+        self.commit()
+
+
+db = DB_()
+db.script("""
+CREATE TABLE IF NOT EXISTS posts(id INTEGER PRIMARY KEY AUTOINCREMENT, media_msg INTEGER, body TEXT DEFAULT '',
+  ts INTEGER, status TEXT DEFAULT 'draft', error TEXT DEFAULT '', targets TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS targets(id INTEGER PRIMARY KEY AUTOINCREMENT, ref TEXT, name TEXT, is_default INTEGER DEFAULT 0,
+  paused INTEGER DEFAULT 0, day_cap INTEGER DEFAULT 3, note TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS sends(post_id INTEGER, target_id INTEGER, ts BIGINT);
+CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT)
+""")
+if db.pg:
+    db.execute("ALTER TABLE posts ALTER COLUMN media_msg TYPE BIGINT")
+
+
+def now(): return int(time.time())
+def fmt(ts): return datetime.fromtimestamp(ts, TZ).strftime("%Y-%m-%d %H:%M") if ts else "-"
+def paused():
+    r = db.execute("SELECT v FROM settings WHERE k='paused'").fetchone()
+    return bool(r and r["v"] == "1")
+def set_paused(v):
+    db.execute("INSERT OR REPLACE INTO settings VALUES('paused',?)", ("1" if v else "0",)); db.commit()
+def ent_ref(ref): return int(ref) if ref.lstrip("-").isdigit() else ref
+
+
+def parse_time(t):
+    t = t.strip().translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+    m = re.fullmatch(r"\+(\d+)\s*([mhd])", t)
+    if m:
+        return now() + int(m.group(1)) * {"m": 60, "h": 3600, "d": 86400}[m.group(2)]
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", t)
+    if m:
+        loc = datetime.now(TZ).replace(hour=int(m.group(1)), minute=int(m.group(2)), second=0, microsecond=0)
+        if loc <= datetime.now(TZ): loc += timedelta(days=1)
+        return int(loc.timestamp())
+    m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2})", t)
+    if m:
+        y, mo, d, h, mi = map(int, m.groups())
+        return int(datetime(y, mo, d, h, mi, tzinfo=TZ).timestamp())
+    return None
+
+
+HELP = ("لوحة الجدولة (الرسائل المحفوظة) 📅\n\n"
+        "إنشاء منشور: أرسل هنا نصاً أو صورة أو فيديو، وأول كلمة بالنص/الكابشن #post\n"
+        "مثال: #post نص المنشور\nبعدها أرسل وقت النشر: 18:30 أو 2026-12-01 18:30 أو +2h\n"
+        "لهدف معين: #post>2,3 نص (بدون رقم = الأهداف الافتراضية)\n\n"
+        "/list المجدولة\n/sent المنشورة\n/time رقم وقت\n/text رقم نص جديد\n"
+        "/pause رقم  /resume رقم  /del رقم  /now رقم\n/pauseall  /resumeall  /status\n"
+        "/targets  /addtarget @اسم_أو_رقم  /deltarget رقم  /resumetarget رقم  /setdefault رقم")
+
+
+def label(r):
+    st = {"draft": "مسودة", "scheduled": "مجدول", "paused": "موقوف", "sent": "منشور", "failed": "فشل"}[r["status"]]
+    return f"#{r['id']} {'🖼 ' if r['media_msg'] else '📝 '}[{st}] {fmt(r['ts'])}\n{(r['body'] or '')[:50]}"
+
+
+last_sent = 0.0
+
+
+async def send_one(client, ref, r):
+    ent = await client.get_entity(ent_ref(ref))
+    if r["media_msg"]:
+        m = await client.get_messages("me", ids=r["media_msg"])
+        if not m or not m.media: raise RuntimeError("media message missing in Saved Messages")
+        await client.send_file(ent, m.media, caption=r["body"] or "", parse_mode="md")
+    else:
+        await client.send_message(ent, r["body"], parse_mode="md", link_preview=False)
+
+
+def targets_for(r):
+    if r["targets"]:
+        ids = [int(x) for x in r["targets"].split(",") if x.isdigit()]
+        return [t for t in (db.execute("SELECT * FROM targets WHERE id=?", (i,)).fetchone() for i in ids) if t]
+    return db.execute("SELECT * FROM targets WHERE is_default=1").fetchall()
+
+
+async def publish(client, r):
+    """One send per target. No retries: any error pauses that target and is reported."""
+    global last_sent
+    ts = targets_for(r)
+    if not ts: raise RuntimeError("no targets")
+    errs = []
+    for t in ts:
+        if db.execute("SELECT 1 FROM sends WHERE post_id=? AND target_id=?", (r["id"], t["id"])).fetchone():
+            continue
+        if t["paused"]:
+            errs.append(f"{t['name']}: paused"); continue
+        n = db.execute("SELECT count(*) c FROM sends WHERE target_id=? AND ts>?", (t["id"], now() - 86400)).fetchone()["c"]
+        if n >= t["day_cap"]:
+            errs.append(f"{t['name']}: daily cap"); continue
+        wait = MIN_GAP - (time.time() - last_sent)
+        if wait > 0: await asyncio.sleep(wait)
+        try:
+            await send_one(client, t["ref"], r)
+            last_sent = time.time()
+            db.execute("INSERT INTO sends VALUES(?,?,?)", (r["id"], t["id"], now())); db.commit()
+        except Exception as e:
+            last_sent = time.time()
+            db.execute("UPDATE targets SET paused=1, note=? WHERE id=?", (type(e).__name__ + ": " + str(e)[:150], t["id"])); db.commit()
+            errs.append(f"{t['name']}: {type(e).__name__} (target paused)")
+    if errs: raise RuntimeError("; ".join(errs))
+
+
+async def tick(client):
+    while True:
+        try:
+            if not paused():
+                for r in db.execute("SELECT * FROM posts WHERE status='scheduled' AND ts<=? ORDER BY ts", (now(),)).fetchall():
+                    try:
+                        await publish(client, r)
+                        db.execute("UPDATE posts SET status='sent' WHERE id=?", (r["id"],))
+                    except Exception as e:
+                        db.execute("UPDATE posts SET status='failed', error=? WHERE id=?", (str(e)[:300], r["id"]))
+                        await client.send_message("me", f"⚠️ مشكلة بنشر #{r['id']}: {str(e)[:250]}")
+                    db.commit()
+        except Exception:
+            log.exception("tick")
+        await asyncio.sleep(20)
+
+
+async def main():
+    if not (API_ID and API_HASH and SESSION):
+        raise SystemExit("API_ID, API_HASH, SESSION required")
+    client = TelegramClient(StringSession(SESSION), API_ID, API_HASH)
+    await client.start()
+    if CHANNEL and not db.execute("SELECT 1 FROM targets").fetchone():
+        ch = await client.get_entity(ent_ref(CHANNEL))
+        db.execute("INSERT INTO targets(ref,name,is_default,day_cap) VALUES(?,?,1,?)", (CHANNEL, getattr(ch, "title", CHANNEL), MAX_PER_DAY)); db.commit()
+    state = {"await": None}
+    own = set()
+
+    @client.on(events.NewMessage(chats="me", outgoing=True))
+    async def panel(ev):
+        t = (ev.raw_text or "").strip()
+        if ev.id in own or t.startswith("⚠️"):
+            return
+        async def reply(s):
+            m = await client.send_message("me", s)
+            own.add(m.id)
+        if t.startswith("/"):
+            p = t.split(None, 2); c = p[0].lower()
+            arg = lambda i: p[i] if len(p) > i else ""
+            if c in ("/start", "/help"): await reply(HELP)
+            elif c == "/list":
+                rs = db.execute("SELECT * FROM posts WHERE status IN ('scheduled','paused','failed') ORDER BY ts").fetchall()
+                await reply("\n\n".join(label(r) for r in rs) or "ما في منشورات مجدولة.")
+            elif c == "/sent":
+                rs = db.execute("SELECT * FROM posts WHERE status='sent' ORDER BY ts DESC LIMIT 10").fetchall()
+                await reply("\n\n".join(label(r) for r in rs) or "ما في منشورات منشورة بعد.")
+            elif c == "/status":
+                n = db.execute("SELECT count(*) c FROM posts WHERE status='scheduled'").fetchone()["c"]
+                await reply(f"النشر: {'موقوف ⏸' if paused() else 'شغال ▶️'}\nمجدول: {n}\nالوقت: {fmt(now())}")
+            elif c == "/targets":
+                rs = db.execute("SELECT * FROM targets").fetchall()
+                await reply("\n".join(f"{r['id']}. {r['name']} {'(افتراضي)' if r['is_default'] else ''} {'⏸ ' + r['note'] if r['paused'] else '✅'} سقف/يوم {r['day_cap']}" for r in rs) or "ما في أهداف.")
+            elif c == "/addtarget" and arg(1):
+                if db.execute("SELECT count(*) c FROM targets").fetchone()["c"] >= MAX_TARGETS:
+                    await reply("وصلت الحد الأقصى للأهداف."); return
+                ref = arg(1)
+                try:
+                    e = await client.get_entity(ent_ref(ref))
+                except Exception as ex:
+                    await reply("ما لقيت الهدف. لازم تكون عضو فيه. " + type(ex).__name__); return
+                name = getattr(e, "title", None) or getattr(e, "first_name", ref)
+                db.execute("INSERT INTO targets(ref,name,day_cap) VALUES(?,?,3)", (ref if ref.startswith("@") else str(e.id), name)); db.commit()
+                await reply(f"تمت إضافة الهدف: {name} (سقف 3 باليوم، غير افتراضي). للنشر فيه: #post>رقم_الهدف نص")
+            elif c == "/setdefault" and arg(1).isdigit():
+                db.execute("UPDATE targets SET is_default=CASE WHEN id=? THEN 1 ELSE is_default END WHERE id=?", (int(arg(1)), int(arg(1))))
+                db.execute("UPDATE targets SET day_cap=? WHERE id=? AND day_cap<?", (MAX_PER_DAY, int(arg(1)), MAX_PER_DAY)); db.commit()
+                await reply("تم، صار هدف افتراضي (سقف %d باليوم)." % MAX_PER_DAY)
+            elif c == "/unsetdefault" and arg(1).isdigit():
+                db.execute("UPDATE targets SET is_default=0 WHERE id=?", (int(arg(1)),)); db.commit(); await reply("تم.")
+            elif c == "/deltarget" and arg(1).isdigit():
+                db.execute("DELETE FROM targets WHERE id=? AND is_default=0", (int(arg(1)),)); db.commit(); await reply("تم.")
+            elif c == "/resumetarget" and arg(1).isdigit():
+                db.execute("UPDATE targets SET paused=0, note='' WHERE id=?", (int(arg(1)),)); db.commit(); await reply("تم استئناف الهدف.")
+            elif c == "/pauseall": set_paused(True); await reply("النشر موقوف ⏸")
+            elif c == "/resumeall": set_paused(False); await reply("النشر شغال ▶️")
+            elif c in ("/pause", "/resume", "/del", "/now", "/time", "/text") and arg(1).isdigit():
+                pid = int(arg(1)); r = db.execute("SELECT * FROM posts WHERE id=?", (pid,)).fetchone()
+                if not r: await reply("غير موجود."); return
+                if c == "/pause": db.execute("UPDATE posts SET status='paused' WHERE id=?", (pid,))
+                elif c == "/resume":
+                    if not r["ts"] or r["ts"] <= now(): await reply("الوقت مضى، استخدم /time رقم وقت"); return
+                    db.execute("UPDATE posts SET status='scheduled' WHERE id=?", (pid,))
+                elif c == "/del": db.execute("DELETE FROM posts WHERE id=?", (pid,))
+                elif c == "/now": db.execute("UPDATE posts SET status='scheduled', ts=? WHERE id=?", (now(), pid))
+                elif c == "/time":
+                    ts = parse_time(arg(2))
+                    if not ts or ts <= now(): await reply("وقت غير صالح."); return
+                    db.execute("UPDATE posts SET ts=?, status='scheduled' WHERE id=?", (ts, pid))
+                elif c == "/text": db.execute("UPDATE posts SET body=? WHERE id=?", (arg(2), pid))
+                db.commit()
+                r = db.execute("SELECT * FROM posts WHERE id=?", (pid,)).fetchone()
+                await reply("تم ✅\n" + (label(r) if r else f"حذف #{pid}"))
+            else: await reply(HELP)
+            return
+        if state["await"]:
+            ts = parse_time(t)
+            if not ts or ts <= now():
+                await reply("وقت غير صالح. جرب: 18:30 أو 2026-12-01 18:30 أو +2h"); return
+            db.execute("UPDATE posts SET ts=?, status='scheduled' WHERE id=?", (ts, state["await"])); db.commit()
+            r = db.execute("SELECT * FROM posts WHERE id=?", (state["await"],)).fetchone(); state["await"] = None
+            await reply("تمت الجدولة ✅\n" + label(r)); return
+        if t.lower().startswith(PREFIX):
+            body = re.sub(r"^#post", "", ev.message.text or "", flags=re.I).lstrip()
+            tg = ""
+            mt = re.match(r"^>\s*([\d,]+)\s*", body)
+            if mt: tg, body = mt.group(1), body[mt.end():]
+            pid_ = db.insert_id("INSERT INTO posts(media_msg, body, targets) VALUES(?,?,?)", (ev.id if ev.media else None, body, tg))
+            state["await"] = pid_
+            await reply(f"تم حفظ المسودة #{pid_}. أرسل وقت النشر الآن (بتوقيت {TZ.key}):\n18:30 أو 2026-12-01 18:30 أو +2h")
+
+    port = os.environ.get("PORT")
+    if port:
+        async def health(r, w):
+            await r.read(1024)
+            w.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"); await w.drain(); w.close()
+        await asyncio.start_server(health, "0.0.0.0", int(port))
+    asyncio.create_task(tick(client))
+    log.info("running")
+    await client.run_until_disconnected()
+
+if __name__ == "__main__":
+    asyncio.run(main())
