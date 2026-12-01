@@ -121,7 +121,7 @@ HELP = ("لوحة الجدولة (الرسائل المحفوظة) 📅\n\n"
         "لهدف معين: #post>2,3 نص (بدون رقم = الأهداف الافتراضية)\n\n"
         "/list المجدولة\n/sent المنشورة\n/time رقم وقت\n/text رقم نص جديد\n"
         "/pause رقم  /resume رقم  /del رقم  /now رقم\n/pauseall  /resumeall  /status\n"
-        "/test رقم_الهدف عدد (اختبار قصير محدود، فقط بمجموعاتك كمشرف)\n/stop  /testlog\n(الصق رابط t.me بالرسائل المحفوظة للانضمام)  /watchgroup رقم_هدف  /joinoff  /joinlog  /joinresume\n/targets  /addtarget @اسم_أو_رقم  /deltarget رقم  /resumetarget رقم  /setdefault رقم")
+        "/test رقم_الهدف عدد (اختبار قصير محدود، فقط بمجموعاتك كمشرف)\n/stop  /testlog\n(الصق رابط t.me بالرسائل المحفوظة للانضمام)  /watchgroup رقم_هدف  /joinoff  /joindry [off]  /joinlog  /joinresume\n/targets  /addtarget @اسم_أو_رقم  /deltarget رقم  /resumetarget رقم  /setdefault رقم")
 
 
 def label(r):
@@ -148,6 +148,18 @@ async def join_links(client, refs, reply, channels_only=False):
         key = ref.lower()
         if key in seen: continue
         seen.add(key)
+        if get_set("join_dry", 0) == 1:
+            # DRY RUN: whole pipeline, nothing is joined, results marked simulated
+            if channels_only and re.search(r"(?:\+|joinchat/)", ref): continue
+            if db.execute("SELECT 1 FROM joins WHERE lower(ref)=? AND result LIKE 'simulated%'", (key,)).fetchone():
+                db.execute("INSERT INTO joins(ts,ref,name,result) VALUES(?,?,?,?)", (now(), ref, "", "simulated skipped duplicate")); db.commit()
+                await reply(f"[تجربة] مكرر: {ref}"); continue
+            if db.execute("SELECT count(*) c FROM joins WHERE ts>? AND result='simulated joined'", (now() - 86400,)).fetchone()["c"] >= 20:
+                db.execute("INSERT INTO joins(ts,ref,name,result) VALUES(?,?,?,?)", (now(), ref, "", "simulated stop: limit 20")); db.commit()
+                await reply("[تجربة] وصلت 20 رابط. توقفت."); return
+            db.execute("INSERT INTO joins(ts,ref,name,result) VALUES(?,?,?,?)", (now(), ref, "", "simulated added")); db.commit()
+            db.execute("INSERT INTO joins(ts,ref,name,result) VALUES(?,?,?,?)", (now(), ref, ref, "simulated joined")); db.commit()
+            await reply(f"[تجربة، ما انضممت فعلياً] كان رح ينضم: {ref}"); continue
         if get_set("join_halt", 0) == 1:
             await reply("الانضمام موقوف بسبب قيد/Flood من تلغرام. للاستئناف بعد ما تتأكد: /joinresume"); return
         if db.execute("SELECT 1 FROM joins WHERE lower(ref)=? AND (result='ok' OR result LIKE 'error%')", (key,)).fetchone():
@@ -468,6 +480,10 @@ async def main():
                 except Exception as ex:
                     await reply("ما قدرت أفتح المجموعة: " + type(ex).__name__); return
                 await reply(f"تم. أراقب روابط القنوات (t.me/اسم) فقط بمجموعة: {tg['name']} وأنضم لها تلقائياً (حد {JOIN_PER_DAY}/يوم، بدون نشر). الإيقاف: /joinoff")
+            elif c == "/joindry":
+                v = 0 if arg(1).lower() == "off" else 1
+                db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("join_dry", str(v))); db.commit()
+                await reply("وضع التجربة شغال: ما في انضمام فعلي، حتى 20 رابط، النتائج بـ /joinlog (simulated). الإيقاف: /joindry off" if v else "وضع التجربة متوقف. الانضمام الفعلي يرجع (حد %d باليوم)." % JOIN_PER_DAY)
             elif c == "/joinoff":
                 db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("join_off", "1")); db.commit(); await reply("تم إيقاف الانضمام التلقائي.")
             elif c == "/joinresume":
