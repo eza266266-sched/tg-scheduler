@@ -121,7 +121,7 @@ HELP = ("لوحة الجدولة (الرسائل المحفوظة) 📅\n\n"
         "لهدف معين: #post>2,3 نص (بدون رقم = الأهداف الافتراضية)\n\n"
         "/list المجدولة\n/sent المنشورة\n/time رقم وقت\n/text رقم نص جديد\n"
         "/pause رقم  /resume رقم  /del رقم  /now رقم\n/pauseall  /resumeall  /status\n"
-        "/test رقم_الهدف عدد (اختبار قصير محدود، فقط بمجموعاتك كمشرف)\n/stop  /testlog\n/join رابط  /joinlog\n/targets  /addtarget @اسم_أو_رقم  /deltarget رقم  /resumetarget رقم  /setdefault رقم")
+        "/test رقم_الهدف عدد (اختبار قصير محدود، فقط بمجموعاتك كمشرف)\n/stop  /testlog\n(الصق رابط t.me بالرسائل المحفوظة للانضمام)  /watchgroup رقم_هدف  /joinoff  /joinlog  /joinresume\n/targets  /addtarget @اسم_أو_رقم  /deltarget رقم  /resumetarget رقم  /setdefault رقم")
 
 
 def label(r):
@@ -130,6 +130,60 @@ def label(r):
 
 
 last_sent = 0.0
+LINK_RE = re.compile(r"(?:https?://)?(?:t\.me|telegram\.me)/(?:\+|joinchat/)?[\w-]+", re.I)
+
+
+def norm_link(x):
+    x = x.strip().rstrip("/.,)")
+    x = re.sub(r"^https?://", "", x, flags=re.I).lower() if False else re.sub(r"^https?://", "", x, flags=re.I)
+    return x
+
+
+async def join_links(client, refs, reply, channels_only=False):
+    """Join only links he placed himself in Saved Messages. Max JOIN_PER_DAY, dedupe, stop on any flood/restriction."""
+    from telethon.errors import FloodWaitError, UserDeactivatedError, PeerFloodError, AuthKeyError
+    seen = set()
+    for raw in refs:
+        ref = norm_link(raw)
+        key = ref.lower()
+        if key in seen: continue
+        seen.add(key)
+        if get_set("join_halt", 0) == 1:
+            await reply("الانضمام موقوف بسبب قيد/Flood من تلغرام. للاستئناف بعد ما تتأكد: /joinresume"); return
+        if db.execute("SELECT 1 FROM joins WHERE lower(ref)=? AND (result='ok' OR result LIKE 'error%')", (key,)).fetchone():
+            db.execute("INSERT INTO joins(ts,ref,name,result) VALUES(?,?,?,?)", (now(), ref, "", "skipped duplicate")); db.commit()
+            await reply(f"سبق وجربته: {ref}"); continue
+        if db.execute("SELECT count(*) c FROM joins WHERE ts>? AND result='ok'", (now() - 86400,)).fetchone()["c"] >= JOIN_PER_DAY:
+            db.execute("INSERT INTO joins(ts,ref,name,result) VALUES(?,?,?,?)", (now(), ref, "", "skipped daily limit")); db.commit()
+            await reply(f"وصلت الحد: {JOIN_PER_DAY} انضمامات باليوم. تخطيت {ref}"); continue
+        if channels_only and re.search(r"(?:\+|joinchat/)", ref):
+            continue  # watch mode: invite links (private groups) are ignored
+        db.execute("INSERT INTO joins(ts,ref,name,result) VALUES(?,?,?,?)", (now(), ref, "", "added")); db.commit()
+        try:
+            m_inv = re.search(r"(?:t\.me|telegram\.me)/(?:\+|joinchat/)([\w-]+)", ref, re.I)
+            if m_inv:
+                from telethon.tl.functions.messages import ImportChatInviteRequest
+                upd = await client(ImportChatInviteRequest(m_inv.group(1)))
+                chats = getattr(upd, "chats", None) or []
+                name = getattr(chats[0], "title", ref) if chats else ref
+            else:
+                from telethon.tl.functions.channels import JoinChannelRequest
+                uname = re.sub(r"^(?:t\.me|telegram\.me)/", "@", ref, flags=re.I) if "/" in ref else ref
+                e = await client.get_entity(ent_ref(uname))
+                if channels_only and not (getattr(e, "broadcast", False)):
+                    db.execute("INSERT INTO joins(ts,ref,name,result) VALUES(?,?,?,?)", (now(), ref, "", "skipped not a channel")); db.commit()
+                    continue
+                await client(JoinChannelRequest(e))
+                name = getattr(e, "title", ref)
+            db.execute("INSERT INTO joins(ts,ref,name,result) VALUES(?,?,?,?)", (now(), ref, name, "ok")); db.commit()
+            await reply(f"تم الانضمام إلى: {name}")
+        except Exception as ex:
+            db.execute("INSERT INTO joins(ts,ref,name,result) VALUES(?,?,?,?)", (now(), ref, "", "error " + type(ex).__name__)); db.commit()
+            if isinstance(ex, (FloodWaitError, PeerFloodError, UserDeactivatedError, AuthKeyError)) or "Restrict" in type(ex).__name__ or "Banned" in type(ex).__name__:
+                db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("join_halt", "1")); db.commit()
+                await reply("توقف كل الانضمام بسبب قيد/Flood من تلغرام: " + type(ex).__name__ + ". للاستئناف: /joinresume"); return
+            await reply("ما تم الانضمام: " + type(ex).__name__)
+        await asyncio.sleep(20)
 test_stop = {"stop": False, "running": False}
 
 
@@ -401,28 +455,23 @@ async def main():
                 db.execute("INSERT INTO targets(ref,name,day_cap) VALUES(?,?,?)", (ref if ref.startswith("@") else str(tl_utils.get_peer_id(e)), name, GROUP_DAY_CAP)); db.commit()
                 await reply(f"تمت إضافة الهدف: {name} (سقف {GROUP_DAY_CAP} باليوم، غير افتراضي). للنشر فيه: #post>رقم_الهدف نص")
             elif c == "/join":
-                if len(p) < 2: await reply("الصيغة: /join رابط_أو_@قناة\nمثال: /join https://t.me/+abc أو /join @channel"); return
-                ref = t.split(None, 1)[1].strip()
-                if len(ref.split()) != 1: await reply("رابط واحد فقط بكل أمر."); return
-                if db.execute("SELECT count(*) c FROM joins WHERE ts>? AND result LIKE 'ok%'", (now() - 86400,)).fetchone()["c"] >= JOIN_PER_DAY:
-                    await reply(f"وصلت الحد: {JOIN_PER_DAY} انضمامات باليوم."); return
+                if len(p) < 2: await reply("الصيغة: /join رابط_أو_@قناة\nأو ببساطة الصق الرابط هنا بالرسائل المحفوظة."); return
+                await join_links(client, [t.split(None, 1)[1].strip().split()[0]], reply)
+            elif c == "/watchgroup" and arg(1).isdigit():
+                tg = db.execute("SELECT * FROM targets WHERE id=?", (int(arg(1)),)).fetchone()
+                if not tg: await reply("رقم الهدف غير موجود. شوف /targets"); return
                 try:
-                    m_inv = re.search(r"(?:t\.me|telegram\.me)/(?:\+|joinchat/)([\w-]+)", ref)
-                    if m_inv:
-                        from telethon.tl.functions.messages import ImportChatInviteRequest
-                        upd = await client(ImportChatInviteRequest(m_inv.group(1)))
-                        chats = getattr(upd, "chats", None) or []
-                        name = getattr(chats[0], "title", ref) if chats else ref
-                    else:
-                        from telethon.tl.functions.channels import JoinChannelRequest
-                        e = await client.get_entity(ent_ref(ref.replace("https://t.me/", "@").replace("http://t.me/", "@")))
-                        await client(JoinChannelRequest(e))
-                        name = getattr(e, "title", ref)
-                    db.execute("INSERT INTO joins(ts,ref,name,result) VALUES(?,?,?,?)", (now(), ref, name, "ok")); db.commit()
-                    await reply(f"تم الانضمام إلى: {name}")
+                    e = await client.get_entity(ent_ref(tg["ref"]))
+                    from telethon import utils as tl_utils
+                    db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("watch_chat", str(tl_utils.get_peer_id(e))))
+                    db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("join_off", "0")); db.commit()
                 except Exception as ex:
-                    db.execute("INSERT INTO joins(ts,ref,name,result) VALUES(?,?,?,?)", (now(), ref, "", "error " + type(ex).__name__)); db.commit()
-                    await reply("ما تم الانضمام: " + type(ex).__name__)
+                    await reply("ما قدرت أفتح المجموعة: " + type(ex).__name__); return
+                await reply(f"تم. أراقب روابط القنوات (t.me/اسم) فقط بمجموعة: {tg['name']} وأنضم لها تلقائياً (حد {JOIN_PER_DAY}/يوم، بدون نشر). الإيقاف: /joinoff")
+            elif c == "/joinoff":
+                db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("join_off", "1")); db.commit(); await reply("تم إيقاف الانضمام التلقائي.")
+            elif c == "/joinresume":
+                db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("join_halt", "0")); db.commit(); await reply("تم استئناف الانضمام.")
             elif c == "/joinlog":
                 rs = db.execute("SELECT * FROM joins ORDER BY id DESC LIMIT 10").fetchall()
                 await reply("\n".join(f"{fmt(r['ts'])} | {r['name'] or r['ref']} | {r['result']}" for r in rs) or "ما في انضمامات بعد.")
@@ -522,6 +571,10 @@ async def main():
                 await reply("تم ✅\n" + (label(r) if r else f"حذف #{pid}"))
             else: await reply(HELP)
             return
+        if not t.lower().startswith(PREFIX):
+            links = LINK_RE.findall(ev.raw_text or "")
+            if links and not state["await"]:
+                await join_links(client, links, reply); return
         if state["await"]:
             ts = parse_time(t)
             if not ts or ts <= now():
@@ -537,6 +590,19 @@ async def main():
             pid_ = db.insert_id("INSERT INTO posts(media_msg, body, targets) VALUES(?,?,?)", (ev.id if ev.media else None, body, tg))
             state["await"] = pid_
             await reply(f"تم حفظ المسودة #{pid_}. أرسل وقت النشر الآن (بتوقيت {TZ.key}):\n18:30 أو 2026-12-01 18:30 أو +2h")
+
+    @client.on(events.NewMessage(incoming=True))
+    async def watcher(ev):
+        wc = get_set("watch_chat", 0)
+        if not wc or get_set("join_off", 0) == 1 or ev.chat_id != wc:
+            return
+        links = [l for l in LINK_RE.findall(ev.raw_text or "")]
+        links = [l for l in links if not re.search(r"(?:t\.me|telegram\.me)/(?:\+|joinchat/|c$|addstickers|share|proxy|socks)", l, re.I)]
+        if not links: return
+        async def note(sx):
+            m = await client.send_message("me", sx)
+            own.add(m.id)
+        await join_links(client, links, note, channels_only=True)
 
     port = os.environ.get("PORT")
     if port:
