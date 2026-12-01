@@ -242,6 +242,11 @@ async def login_server(port):
                     return
         except Exception as e:
             log.warning("qr task: %s", type(e).__name__)
+            try:
+                if await c.is_user_authorized():
+                    await finish(); return
+            except Exception:
+                pass
             st["qrerr"] = type(e).__name__
 
     async def qr_page(req):
