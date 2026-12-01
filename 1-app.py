@@ -16,7 +16,11 @@ TZ = ZoneInfo(os.environ.get("TIMEZONE", "Asia/Baghdad"))
 DB = os.environ.get("DB_PATH", "data.db")
 MAX_PER_DAY = int(os.environ.get("MAX_PER_DAY", "20"))   # default (own channel) daily cap
 MIN_GAP = int(os.environ.get("MIN_GAP_SECONDS", "30"))
-MAX_TARGETS = 10
+MAX_TARGETS = int(os.environ.get("MAX_TARGETS", "10"))
+GROUP_DAY_CAP = int(os.environ.get("GROUP_DAY_CAP", "3"))
+TEST_MAX_COUNT = int(os.environ.get("TEST_MAX_COUNT", "10"))
+TEST_PER_DAY = int(os.environ.get("TEST_PER_DAY", "2"))
+TEST_MIN_GAP = max(MIN_GAP, int(os.environ.get("TEST_MIN_GAP_SECONDS", "30")))
 PREFIX = "#post"
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
@@ -75,7 +79,8 @@ CREATE TABLE IF NOT EXISTS targets(id INTEGER PRIMARY KEY AUTOINCREMENT, ref TEX
   paused INTEGER DEFAULT 0, day_cap INTEGER DEFAULT 3, note TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS sends(post_id INTEGER, target_id INTEGER, ts BIGINT);
 CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
-CREATE TABLE IF NOT EXISTS tests(target_id INTEGER, ts BIGINT)
+CREATE TABLE IF NOT EXISTS tests(target_id INTEGER, ts BIGINT);
+CREATE TABLE IF NOT EXISTS testlog(id INTEGER PRIMARY KEY AUTOINCREMENT, target_id INTEGER, name TEXT, ts BIGINT, requested INTEGER, sent INTEGER DEFAULT 0, errors INTEGER DEFAULT 0, floods INTEGER DEFAULT 0, paused INTEGER DEFAULT 0, status TEXT DEFAULT 'running', note TEXT DEFAULT '')
 """)
 if db.pg:
     db.execute("ALTER TABLE posts ALTER COLUMN media_msg TYPE BIGINT")
@@ -114,7 +119,7 @@ HELP = ("لوحة الجدولة (الرسائل المحفوظة) 📅\n\n"
         "لهدف معين: #post>2,3 نص (بدون رقم = الأهداف الافتراضية)\n\n"
         "/list المجدولة\n/sent المنشورة\n/time رقم وقت\n/text رقم نص جديد\n"
         "/pause رقم  /resume رقم  /del رقم  /now رقم\n/pauseall  /resumeall  /status\n"
-        "/test رقم_الهدف عدد (اختبار قصير، حتى 10 رسائل، فاصل 30 ثانية، مرتين باليوم لكل هدف، فقط بمجموعاتك كمشرف)\n/targets  /addtarget @اسم_أو_رقم  /deltarget رقم  /resumetarget رقم  /setdefault رقم")
+        "/test رقم_الهدف عدد (اختبار قصير محدود، فقط بمجموعاتك كمشرف)\n/testlog نتائج الاختبارات\n/targets  /addtarget @اسم_أو_رقم  /deltarget رقم  /resumetarget رقم  /setdefault رقم")
 
 
 def label(r):
@@ -318,7 +323,7 @@ async def main():
             raise SystemExit("PHONE and LOGIN_TOKEN required for first login")
         await login_server(int(os.environ.get("PORT", "10000")))
         return
-    client = TelegramClient(StringSession(SESSION), API_ID, API_HASH)
+    client = TelegramClient(StringSession(SESSION), API_ID, API_HASH, flood_sleep_threshold=0)
     await client.start()
     try:
         await client.get_dialogs(limit=500)  # fill entity cache so stored ids resolve
@@ -379,8 +384,11 @@ async def main():
                     await reply("ما لقيت الهدف. لازم تكون عضو فيه. " + type(ex).__name__); return
                 from telethon import utils as tl_utils
                 name = getattr(e, "title", None) or getattr(e, "first_name", ref)
-                db.execute("INSERT INTO targets(ref,name,day_cap) VALUES(?,?,3)", (ref if ref.startswith("@") else str(tl_utils.get_peer_id(e)), name)); db.commit()
-                await reply(f"تمت إضافة الهدف: {name} (سقف 3 باليوم، غير افتراضي). للنشر فيه: #post>رقم_الهدف نص")
+                db.execute("INSERT INTO targets(ref,name,day_cap) VALUES(?,?,?)", (ref if ref.startswith("@") else str(tl_utils.get_peer_id(e)), name, GROUP_DAY_CAP)); db.commit()
+                await reply(f"تمت إضافة الهدف: {name} (سقف {GROUP_DAY_CAP} باليوم، غير افتراضي). للنشر فيه: #post>رقم_الهدف نص")
+            elif c == "/testlog":
+                rs = db.execute("SELECT * FROM testlog ORDER BY id DESC LIMIT 5").fetchall()
+                await reply("\n\n".join(f"اختبار #{r['id']} | {r['name']} | {fmt(r['ts'])}\nأُرسلت {r['sent']}/{r['requested']} | أخطاء {r['errors']} | flood {r['floods']} | إيقاف الهدف: {'نعم' if r['paused'] else 'لا'} | {r['status']}" + (f"\n{r['note']}" if r['note'] else "") for r in rs) or "ما في اختبارات بعد.")
             elif c == "/test":
                 a = t.split()
                 if len(a) != 3 or not a[1].isdigit() or not a[2].isdigit():
@@ -389,9 +397,9 @@ async def main():
                 tg = db.execute("SELECT * FROM targets WHERE id=?", (tid,)).fetchone()
                 if not tg: await reply("رقم الهدف غير موجود. شوف /targets"); return
                 if tg["paused"]: await reply("الهدف موقوف. استخدم /resumetarget أولاً."); return
-                if not 1 <= n <= 10: await reply("العدد من 1 إلى 10."); return
-                if db.execute("SELECT count(*) c FROM tests WHERE target_id=? AND ts>?", (tid, now() - 86400)).fetchone()["c"] >= 2:
-                    await reply("وصلت الحد: اختبارين باليوم لكل هدف."); return
+                if not 1 <= n <= TEST_MAX_COUNT: await reply(f"العدد من 1 إلى {TEST_MAX_COUNT}."); return
+                if db.execute("SELECT count(*) c FROM tests WHERE target_id=? AND ts>?", (tid, now() - 86400)).fetchone()["c"] >= TEST_PER_DAY:
+                    await reply(f"وصلت الحد: {TEST_PER_DAY} اختبارات باليوم لكل هدف."); return
                 try:
                     ent = await client.get_entity(ent_ref(tg["ref"]))
                     perm = await client.get_permissions(ent, "me")
@@ -399,22 +407,27 @@ async def main():
                         await reply("الاختبار فقط بالمجموعات/القنوات اللي أنت مشرف أو مالك فيها."); return
                 except Exception as ex:
                     await reply("ما قدرت أتحقق من الصلاحية: " + type(ex).__name__); return
-                db.execute("INSERT INTO tests VALUES(?,?)", (tid, now())); db.commit()
-                await reply(f"بدأ الاختبار على {tg['name']}: {n} رسائل، كل 30 ثانية. يتوقف لوحده.")
+                db.execute("INSERT INTO tests VALUES(?,?)", (tid, now()))
+                lid = db.insert_id("INSERT INTO testlog(target_id,name,ts,requested) VALUES(?,?,?,?)", (tid, tg["name"], now(), n)); db.commit()
+                await reply(f"بدأ الاختبار #{lid} على {tg['name']}: {n} رسائل، كل {TEST_MIN_GAP} ثانية. يتوقف لوحده. النتيجة: /testlog")
                 async def run_test():
                     global last_sent
-                    sent = 0
+                    sent = errs = floods = 0; paused_ = 0; status = "انتهى"; note = ""
+                    from telethon.errors import FloodWaitError
                     for i in range(1, n + 1):
-                        wait = MIN_GAP - (time.time() - last_sent)
+                        wait = TEST_MIN_GAP - (time.time() - last_sent)
                         if wait > 0: await asyncio.sleep(wait)
                         try:
                             await client.send_message(ent, f"رسالة اختبار {i}/{n}")
                             last_sent = time.time(); sent += 1
                         except Exception as ex:
-                            last_sent = time.time()
-                            db.execute("UPDATE targets SET paused=1, note=? WHERE id=?", (type(ex).__name__ + ": " + str(ex)[:150], tid)); db.commit()
-                            await reply(f"توقف الاختبار عند {i}: {type(ex).__name__} (الهدف موقوف)"); return
-                    await reply(f"انتهى الاختبار: أُرسلت {sent}/{n}.")
+                            last_sent = time.time(); errs += 1
+                            if isinstance(ex, FloodWaitError): floods += 1
+                            note = type(ex).__name__ + ": " + str(ex)[:120]
+                            db.execute("UPDATE targets SET paused=1, note=? WHERE id=?", (note, tid)); paused_ = 1
+                            status = f"توقف عند {i}"; break
+                    db.execute("UPDATE testlog SET sent=?, errors=?, floods=?, paused=?, status=?, note=? WHERE id=?", (sent, errs, floods, paused_, status, note, lid)); db.commit()
+                    await reply(f"{status}: أُرسلت {sent}/{n}، أخطاء {errs}، flood {floods}. التفاصيل: /testlog")
                 asyncio.create_task(run_test())
             elif c == "/setdefault" and arg(1).isdigit():
                 db.execute("UPDATE targets SET is_default=CASE WHEN id=? THEN 1 ELSE is_default END WHERE id=?", (int(arg(1)), int(arg(1))))
