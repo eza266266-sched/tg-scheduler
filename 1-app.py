@@ -241,7 +241,7 @@ async def login_server(port):
                     pw_step["on"] = True
                     return
         except Exception as e:
-            log.warning("qr task: %s", type(e).__name__)
+            log.exception("qr task failed")
             try:
                 if await c.is_user_authorized():
                     await finish(); return
