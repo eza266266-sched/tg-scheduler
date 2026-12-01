@@ -319,6 +319,10 @@ async def main():
         return
     client = TelegramClient(StringSession(SESSION), API_ID, API_HASH)
     await client.start()
+    try:
+        await client.get_dialogs(limit=500)  # fill entity cache so stored ids resolve
+    except Exception:
+        log.exception('dialogs')
     if CHANNEL and not db.execute("SELECT 1 FROM targets").fetchone():
         ch = await client.get_entity(ent_ref(CHANNEL))
         db.execute("INSERT INTO targets(ref,name,is_default,day_cap) VALUES(?,?,1,?)", (CHANNEL, getattr(ch, "title", CHANNEL), MAX_PER_DAY)); db.commit()
@@ -352,13 +356,29 @@ async def main():
             elif c == "/addtarget" and arg(1):
                 if db.execute("SELECT count(*) c FROM targets").fetchone()["c"] >= MAX_TARGETS:
                     await reply("وصلت الحد الأقصى للأهداف."); return
-                ref = arg(1)
+                ref = t.split(None, 1)[1].strip()
                 try:
-                    e = await client.get_entity(ent_ref(ref))
+                    e = None
+                    m_inv = re.search(r"(?:t\.me|telegram\.me)/(?:\+|joinchat/)([\w-]+)", ref)
+                    if m_inv:
+                        from telethon.tl.functions.messages import CheckChatInviteRequest
+                        inv = await client(CheckChatInviteRequest(m_inv.group(1)))
+                        e = getattr(inv, "chat", None)  # only set when already a member; never joins
+                        if e is None:
+                            await reply("لست عضواً بهذه المجموعة (أو الرابط غير صالح). ما أنضم تلقائياً. انضم أنت أولاً ثم أعد المحاولة."); return
+                    elif ref.startswith("@") or ref.lstrip("-").isdigit() or "t.me/" in ref:
+                        e = await client.get_entity(ent_ref(ref))
+                    else:
+                        hits = [d for d in await client.get_dialogs(limit=500) if (d.is_group or d.is_channel) and ref.lower() in (d.name or "").lower()]
+                        if len(hits) != 1:
+                            await reply(("لقيت أكثر من نتيجة، اكتب الاسم أدق:\n" + "\n".join(d.name for d in hits[:10])) if hits else "ما لقيت مجموعة أو قناة بهذا الاسم بين محادثاتك.")
+                            return
+                        e = hits[0].entity
                 except Exception as ex:
                     await reply("ما لقيت الهدف. لازم تكون عضو فيه. " + type(ex).__name__); return
+                from telethon import utils as tl_utils
                 name = getattr(e, "title", None) or getattr(e, "first_name", ref)
-                db.execute("INSERT INTO targets(ref,name,day_cap) VALUES(?,?,3)", (ref if ref.startswith("@") else str(e.id), name)); db.commit()
+                db.execute("INSERT INTO targets(ref,name,day_cap) VALUES(?,?,3)", (ref if ref.startswith("@") else str(tl_utils.get_peer_id(e)), name)); db.commit()
                 await reply(f"تمت إضافة الهدف: {name} (سقف 3 باليوم، غير افتراضي). للنشر فيه: #post>رقم_الهدف نص")
             elif c == "/setdefault" and arg(1).isdigit():
                 db.execute("UPDATE targets SET is_default=CASE WHEN id=? THEN 1 ELSE is_default END WHERE id=?", (int(arg(1)), int(arg(1))))
