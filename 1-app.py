@@ -185,9 +185,86 @@ async def tick(client):
         await asyncio.sleep(20)
 
 
+import secrets
+from aiohttp import web
+from telethon.errors import SessionPasswordNeededError
+
+PHONE = os.environ.get("PHONE", "")
+LOGIN_TOKEN = os.environ.get("LOGIN_TOKEN", "")
+
+
+def load_session():
+    s = os.environ.get("SESSION", "")
+    if s: return s
+    r = db.execute("SELECT v FROM settings WHERE k='session'").fetchone()
+    return r["v"] if r else ""
+
+
+PAGE = """<html dir=rtl><meta name=viewport content="width=device-width,initial-scale=1"><body style="font-family:sans-serif;max-width:420px;margin:40px auto;font-size:20px">
+<h3>تسجيل الدخول للجدولة</h3>%s</body></html>"""
+
+
+async def login_server(port):
+    """No session yet: serve a private login page. Code/password are typed here, never in chat."""
+    st = {"client": None, "hash": None, "done": False}
+    pw_step = {"on": False}
+
+    async def page(req):
+        if st["done"]:
+            return web.Response(text=PAGE % "تم ✅ الجدولة شغالة. تقدر تسكر الصفحة.", content_type="text/html")
+        if st["client"] is None:
+            return web.Response(text=PAGE % '<form method=post><button style="font-size:22px;padding:12px">ابعث الكود لتلغرام</button></form>', content_type="text/html")
+        if pw_step["on"]:
+            f = "كلمة سر التحقق بخطوتين:<br><form method=post><input name=pw type=password style='font-size:22px'><br><br><button style='font-size:22px'>دخول</button></form>"
+        else:
+            f = "اكتب الكود اللي وصلك من تلغرام:<br><form method=post><input name=code inputmode=numeric style='font-size:22px'><br><br><button style='font-size:22px'>دخول</button></form>"
+        return web.Response(text=PAGE % f, content_type="text/html")
+
+    async def post(req):
+        if st["done"]:
+            return await page(req)
+        d = await req.post()
+        try:
+            if st["client"] is None:
+                st["client"] = TelegramClient(StringSession(), API_ID, API_HASH)
+                await st["client"].connect()
+                sent = await st["client"].send_code_request(PHONE)
+                st["hash"] = sent.phone_code_hash
+            elif pw_step["on"]:
+                await st["client"].sign_in(password=d.get("pw", ""))
+            else:
+                try:
+                    await st["client"].sign_in(PHONE, d.get("code", "").strip(), phone_code_hash=st["hash"])
+                except SessionPasswordNeededError:
+                    pw_step["on"] = True
+                    return await page(req)
+            if await st["client"].is_user_authorized():
+                db.execute("INSERT OR REPLACE INTO settings VALUES('session',?)", (st["client"].session.save(),)); db.commit()
+                st["done"] = True
+                await st["client"].disconnect()
+                asyncio.get_event_loop().call_later(3, lambda: os._exit(0))  # Render restarts service, now with session
+        except Exception as e:
+            return web.Response(text=PAGE % ("خطأ: " + type(e).__name__ + '<br><a href="">رجوع</a>'), content_type="text/html")
+        return await page(req)
+
+    app = web.Application()
+    app.router.add_get("/", lambda r: web.Response(text="ok"))
+    app.router.add_get("/login/" + LOGIN_TOKEN, page)
+    app.router.add_post("/login/" + LOGIN_TOKEN, post)
+    runner = web.AppRunner(app); await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", port).start()
+    await asyncio.Event().wait()
+
+
 async def main():
-    if not (API_ID and API_HASH and SESSION):
-        raise SystemExit("API_ID, API_HASH, SESSION required")
+    if not (API_ID and API_HASH):
+        raise SystemExit("API_ID, API_HASH required")
+    SESSION = load_session()
+    if not SESSION:
+        if not (PHONE and LOGIN_TOKEN):
+            raise SystemExit("PHONE and LOGIN_TOKEN required for first login")
+        await login_server(int(os.environ.get("PORT", "10000")))
+        return
     client = TelegramClient(StringSession(SESSION), API_ID, API_HASH)
     await client.start()
     if CHANNEL and not db.execute("SELECT 1 FROM targets").fetchone():
