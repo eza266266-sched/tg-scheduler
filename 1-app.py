@@ -19,6 +19,7 @@ MIN_GAP = int(os.environ.get("MIN_GAP_SECONDS", "30"))
 MAX_TARGETS = int(os.environ.get("MAX_TARGETS", "10"))
 GROUP_DAY_CAP = int(os.environ.get("GROUP_DAY_CAP", "3"))
 TEST_MAX_COUNT = int(os.environ.get("TEST_MAX_COUNT", "10"))
+WATCH_PER_DAY = int(os.environ.get("WATCH_PER_DAY", "20"))
 JOIN_PER_DAY = int(os.environ.get("JOIN_PER_DAY", "5"))
 TEST_PER_DAY = int(os.environ.get("TEST_PER_DAY", "2"))
 TEST_MIN_GAP = max(MIN_GAP, int(os.environ.get("TEST_MIN_GAP_SECONDS", "30")))
@@ -81,6 +82,7 @@ CREATE TABLE IF NOT EXISTS targets(id INTEGER PRIMARY KEY AUTOINCREMENT, ref TEX
 CREATE TABLE IF NOT EXISTS sends(post_id INTEGER, target_id INTEGER, ts BIGINT);
 CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS tests(target_id INTEGER, ts BIGINT);
+CREATE TABLE IF NOT EXISTS jq(id INTEGER PRIMARY KEY AUTOINCREMENT, ref TEXT, name TEXT, status TEXT, note TEXT DEFAULT '', ts BIGINT);
 CREATE TABLE IF NOT EXISTS joins(id INTEGER PRIMARY KEY AUTOINCREMENT, ts BIGINT, ref TEXT, name TEXT, result TEXT);
 CREATE TABLE IF NOT EXISTS testlog(id INTEGER PRIMARY KEY AUTOINCREMENT, target_id INTEGER, name TEXT, ts BIGINT, requested INTEGER, sent INTEGER DEFAULT 0, errors INTEGER DEFAULT 0, floods INTEGER DEFAULT 0, paused INTEGER DEFAULT 0, status TEXT DEFAULT 'running', note TEXT DEFAULT '')
 """)
@@ -121,7 +123,7 @@ HELP = ("لوحة الجدولة (الرسائل المحفوظة) 📅\n\n"
         "لهدف معين: #post>2,3 نص (بدون رقم = الأهداف الافتراضية)\n\n"
         "/list المجدولة\n/sent المنشورة\n/time رقم وقت\n/text رقم نص جديد\n"
         "/pause رقم  /resume رقم  /del رقم  /now رقم\n/pauseall  /resumeall  /status\n"
-        "/test رقم_الهدف عدد (اختبار قصير محدود، فقط بمجموعاتك كمشرف)\n/stop  /testlog\n(الصق رابط t.me بالرسائل المحفوظة للانضمام)  /watchgroup رقم_هدف|off  /joinon  /joinoff  /joindry [off]  /joinlog  /joinresume\n/targets  /addtarget @اسم_أو_رقم  /deltarget رقم  /resumetarget رقم  /setdefault رقم")
+        "/test رقم_الهدف عدد (اختبار قصير محدود، فقط بمجموعاتك كمشرف)\n/stop  /testlog\n(الصق رابط t.me بالرسائل المحفوظة للانضمام)  /watchgroup رقم_هدف|off  /queue  /approve  /autoapprove on|off  /joinoff  /joinresume  /joindry [off]  /joinlog  /joinresume\n/targets  /addtarget @اسم_أو_رقم  /deltarget رقم  /resumetarget رقم  /setdefault رقم")
 
 
 def label(r):
@@ -137,6 +139,77 @@ def norm_link(x):
     x = x.strip().rstrip("/.,)")
     x = re.sub(r"^https?://", "", x, flags=re.I).lower() if False else re.sub(r"^https?://", "", x, flags=re.I)
     return x
+
+
+HALT_ERRS = ("FloodWait", "PeerFlood", "UserDeactivated", "AuthKey", "Restrict", "Banned", "ChannelsTooMuch", "UserBannedInChannel")
+
+
+def join_blocked():
+    return get_set("join_off", 0) == 1 or get_set("join_halt", 0) == 1
+
+
+async def validate_and_queue(client, raw, notify):
+    """Watched group: validate a channel link and add it to the review queue. Never joins."""
+    from telethon.tl.types import Channel
+    from telethon.errors import UserNotParticipantError
+    ref = norm_link(raw)
+    key = ref.lower()
+    if db.execute("SELECT 1 FROM jq WHERE lower(ref)=?", (key,)).fetchone():
+        return  # dedupe
+    if db.execute("SELECT count(*) c FROM jq WHERE ts>?", (now() - 86400,)).fetchone()["c"] >= WATCH_PER_DAY:
+        return
+    def add(status, name="", note=""):
+        db.execute("INSERT INTO jq(ref,name,status,note,ts) VALUES(?,?,?,?,?)", (ref, name, status, note, now())); db.commit()
+    uname = re.sub(r"^(?:t\.me|telegram\.me)/", "@", ref, flags=re.I)
+    try:
+        e = await client.get_entity(ent_ref(uname))
+    except Exception as ex:
+        add("skipped", "", "invalid: " + type(ex).__name__); return
+    if not (isinstance(e, Channel) and getattr(e, "broadcast", False)):
+        add("skipped", getattr(e, "title", "") or "", "not a public channel"); return
+    try:
+        await client.get_permissions(e, "me")
+        add("skipped", e.title, "already joined"); return
+    except UserNotParticipantError:
+        pass
+    except Exception as ex:
+        add("skipped", e.title, "check failed: " + type(ex).__name__); return
+    if get_set("auto_approve", 0) == 1:
+        add("approved", e.title, "auto")
+        await notify(f"موافقة تلقائية: {e.title}")
+        await process_approved(client, notify)
+    else:
+        add("pending", e.title)
+        await notify(f"رابط قناة جديد بانتظار موافقتك: {e.title}. شوف /queue")
+
+
+async def process_approved(client, notify=None):
+    """Join approved queue items within the daily cap. Stops on any flood/restriction."""
+    if join_blocked(): return
+    from telethon.tl.functions.channels import JoinChannelRequest
+    dry = get_set("join_dry", 0) == 1
+    while True:
+        if join_blocked(): return
+        done = db.execute("SELECT count(*) c FROM jq WHERE status IN ('joined','simulated') AND ts>?", (now() - 86400,)).fetchone()["c"]
+        if done >= (20 if dry else JOIN_PER_DAY): return
+        r = db.execute("SELECT * FROM jq WHERE status='approved' ORDER BY id LIMIT 1").fetchone()
+        if not r: return
+        if dry:
+            db.execute("UPDATE jq SET status='simulated', ts=? WHERE id=?", (now(), r["id"])); db.commit(); continue
+        try:
+            uname = re.sub(r"^(?:t\.me|telegram\.me)/", "@", r["ref"], flags=re.I)
+            e = await client.get_entity(ent_ref(uname))
+            await client(JoinChannelRequest(e))
+            db.execute("UPDATE jq SET status='joined', ts=? WHERE id=?", (now(), r["id"])); db.commit()
+            if notify: await notify(f"تم الانضمام إلى: {r['name']}")
+        except Exception as ex:
+            n = type(ex).__name__
+            db.execute("UPDATE jq SET status='failed', note=?, ts=? WHERE id=?", (n, now(), r["id"])); db.commit()
+            if any(h in n for h in HALT_ERRS):
+                db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("join_halt", "1")); db.commit()
+                if notify: await notify("توقف الانضمام بسبب قيد/Flood من تلغرام: " + n + ". للاستئناف: /joinresume")
+                return
+        await asyncio.sleep(20)
 
 
 async def join_links(client, refs, reply, channels_only=False):
@@ -479,25 +552,43 @@ async def main():
                     e = await client.get_entity(ent_ref(tg["ref"]))
                     from telethon import utils as tl_utils
                     db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("watch_chat", str(tl_utils.get_peer_id(e))))
-                    db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("watch_real", "0")); db.commit()
+                    db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("join_off", "0")); db.commit()
                 except Exception as ex:
                     await reply("ما قدرت أفتح المجموعة: " + type(ex).__name__); return
-                await reply(f"تم. أراقب بالخلفية روابط القنوات (t.me/اسم) بمجموعة: {tg['name']} وأسجلها بـ /joinlog كـ simulated فقط، بدون انضمام. للانضمام الفعلي (حد {JOIN_PER_DAY}/يوم): /joinon. للرجوع للتجربة: /joinoff. لإيقاف المراقبة: /watchgroup off")
+                await reply(f"تم. أراقب بالخلفية روابط القنوات (t.me/اسم) بمجموعة: {tg['name']}. أتحقق منها وأحطها بالطابور فقط، ما أنضم لشي قبل موافقتك: /queue ثم /approve. الحد {JOIN_PER_DAY} انضمام/يوم. الإيقاف: /joinoff أو /watchgroup off")
             elif c == "/joindry":
                 v = 0 if arg(1).lower() == "off" else 1
                 db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("join_dry", str(v))); db.commit()
                 await reply("وضع التجربة شغال: ما في انضمام فعلي، حتى 20 رابط، النتائج بـ /joinlog (simulated). الإيقاف: /joindry off" if v else "وضع التجربة متوقف. الانضمام الفعلي يرجع (حد %d باليوم)." % JOIN_PER_DAY)
-            elif c == "/joinon":
-                if not get_set("watch_chat", 0): await reply("حدد المجموعة أولاً: /watchgroup رقم_الهدف"); return
-                db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("watch_real", "1")); db.commit()
-                await reply(f"الانضمام الفعلي شغال لروابط القنوات من المجموعة المراقبة (حد {JOIN_PER_DAY}/يوم، قناة فقط، بدون نشر). الرجوع للتجربة: /joinoff")
+            elif c == "/autoapprove":
+                v = arg(1).lower()
+                if v not in ("on", "off"): await reply("الصيغة: /autoapprove on أو off. الحالة الحالية: " + ("on" if get_set("auto_approve", 0) == 1 else "off")); return
+                db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("auto_approve", "1" if v == "on" else "0")); db.commit()
+                await reply("الموافقة التلقائية: " + v + f". تبقى ضمن حد {JOIN_PER_DAY}/يوم وتتوقف عند أي خطأ.")
+            elif c == "/queue":
+                rs = db.execute("SELECT * FROM jq WHERE status IN ('pending','approved') ORDER BY id LIMIT 30").fetchall()
+                await reply("\n".join(f"{r['id']}. {r['name']} ({r['ref']}) [{'بانتظار' if r['status']=='pending' else 'موافق عليه'}]" for r in rs) + "\n\nللموافقة: /approve 1,2 أو /approve all" if rs else "الطابور فاضي.")
+            elif c == "/approve":
+                arg1 = arg(1).replace(" ", "")
+                if arg1.lower() == "all":
+                    db.execute("UPDATE jq SET status='approved' WHERE status='pending'")
+                else:
+                    ids = [int(x) for x in arg1.split(",") if x.isdigit()]
+                    if not ids: await reply("الصيغة: /approve 1,2 أو /approve all"); return
+                    for i in ids: db.execute("UPDATE jq SET status='approved' WHERE id=? AND status='pending'", (i,))
+                db.commit()
+                await reply(f"تمت الموافقة. الانضمام ضمن الحد ({JOIN_PER_DAY}/يوم)، والباقي ينتظر لليوم التالي.")
+                async def note2(sx):
+                    m = await client.send_message("me", sx); own.add(m.id)
+                asyncio.create_task(process_approved(client, note2))
             elif c == "/joinoff":
-                db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("watch_real", "0")); db.commit(); await reply("رجعنا للتجربة فقط (تسجيل بدون انضمام) للمجموعة المراقبة.")
+                db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("join_off", "1")); db.commit(); await reply("تم إيقاف كل شي: ما في مراقبة ولا انضمام. للاستئناف: /joinresume")
             elif c == "/joinresume":
-                db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("join_halt", "0")); db.commit(); await reply("تم استئناف الانضمام.")
+                db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("join_halt", "0")); db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("join_off", "0")); db.commit(); await reply("تم الاستئناف.")
             elif c == "/joinlog":
-                rs = db.execute("SELECT * FROM joins ORDER BY id DESC LIMIT 10").fetchall()
-                await reply("\n".join(f"{fmt(r['ts'])} | {r['name'] or r['ref']} | {r['result']}" for r in rs) or "ما في انضمامات بعد.")
+                rs = db.execute("SELECT * FROM jq ORDER BY id DESC LIMIT 15").fetchall()
+                st = {"pending": "بانتظار", "approved": "موافق", "joined": "انضم", "failed": "فشل", "skipped": "تخطى", "simulated": "تجربة"}
+                await reply("\n".join(f"{r['id']}. {r['name'] or r['ref']} | {st.get(r['status'], r['status'])}" + (f" ({r['note']})" if r['note'] else "") + f" | {fmt(r['ts'])}" for r in rs) or "السجل فاضي.")
             elif c == "/testset":
                 a = t.split()
                 if len(a) != 4 or not all(x.isdigit() for x in a[1:]):
@@ -625,7 +716,9 @@ async def main():
         async def note(sx):
             m = await client.send_message("me", sx)
             own.add(m.id)
-        await join_links(client, links, note, channels_only=True)
+        if get_set("join_off", 0) == 1: return
+        for l in links[:5]:
+            await validate_and_queue(client, l, note)
 
     port = os.environ.get("PORT")
     if port:
@@ -634,6 +727,14 @@ async def main():
             w.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"); await w.drain(); w.close()
         await asyncio.start_server(health, "0.0.0.0", int(port))
     asyncio.create_task(tick(client))
+    async def join_loop():
+        async def note(sx):
+            m = await client.send_message("me", sx); own.add(m.id)
+        while True:
+            try: await process_approved(client, note)
+            except Exception: log.exception("join_loop")
+            await asyncio.sleep(600)
+    asyncio.create_task(join_loop())
     log.info("running")
     await client.run_until_disconnected()
 
