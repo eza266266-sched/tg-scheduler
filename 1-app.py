@@ -119,7 +119,7 @@ HELP = ("لوحة الجدولة (الرسائل المحفوظة) 📅\n\n"
         "لهدف معين: #post>2,3 نص (بدون رقم = الأهداف الافتراضية)\n\n"
         "/list المجدولة\n/sent المنشورة\n/time رقم وقت\n/text رقم نص جديد\n"
         "/pause رقم  /resume رقم  /del رقم  /now رقم\n/pauseall  /resumeall  /status\n"
-        "/test رقم_الهدف عدد (اختبار قصير محدود، فقط بمجموعاتك كمشرف)\n/testlog نتائج الاختبارات\n/targets  /addtarget @اسم_أو_رقم  /deltarget رقم  /resumetarget رقم  /setdefault رقم")
+        "/test رقم_الهدف عدد (اختبار قصير محدود، فقط بمجموعاتك كمشرف)\n/stop  /testlog\n/targets  /addtarget @اسم_أو_رقم  /deltarget رقم  /resumetarget رقم  /setdefault رقم")
 
 
 def label(r):
@@ -128,6 +128,18 @@ def label(r):
 
 
 last_sent = 0.0
+test_stop = {"stop": False, "running": False}
+
+
+def get_set(k, default):
+    r = db.execute("SELECT v FROM settings WHERE k=?", (k,)).fetchone()
+    try: return int(r["v"]) if r else default
+    except Exception: return default
+
+
+def eff_count(): return max(1, min(get_set("test_count", TEST_MAX_COUNT), TEST_MAX_COUNT))
+def eff_gap(): return max(get_set("test_gap", TEST_MIN_GAP), TEST_MIN_GAP)
+def eff_perday(): return max(0, min(get_set("test_perday", TEST_PER_DAY), TEST_PER_DAY))
 
 
 async def send_one(client, ref, r):
@@ -386,20 +398,38 @@ async def main():
                 name = getattr(e, "title", None) or getattr(e, "first_name", ref)
                 db.execute("INSERT INTO targets(ref,name,day_cap) VALUES(?,?,?)", (ref if ref.startswith("@") else str(tl_utils.get_peer_id(e)), name, GROUP_DAY_CAP)); db.commit()
                 await reply(f"تمت إضافة الهدف: {name} (سقف {GROUP_DAY_CAP} باليوم، غير افتراضي). للنشر فيه: #post>رقم_الهدف نص")
+            elif c == "/testset":
+                a = t.split()
+                if len(a) != 4 or not all(x.isdigit() for x in a[1:]):
+                    await reply(f"الصيغة: /testset عدد فاصل_ثواني مرات_باليوم\nمثال: /testset 5 60 1\nالحدود القصوى (من إعدادات الخادم فقط): عدد {TEST_MAX_COUNT}، فاصل أدنى {TEST_MIN_GAP} ثانية، {TEST_PER_DAY} مرات باليوم.\nالحالي: عدد {eff_count()}، فاصل {eff_gap()}، مرات {eff_perday()}"); return
+                vals = (min(max(int(a[1]), 1), TEST_MAX_COUNT), max(int(a[2]), TEST_MIN_GAP), min(int(a[3]), TEST_PER_DAY))
+                for k, v in zip(("test_count", "test_gap", "test_perday"), vals):
+                    db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (k, str(v)))
+                db.commit()
+                await reply(f"تم. عدد {vals[0]}، فاصل {vals[1]} ثانية، {vals[2]} مرات باليوم لكل هدف. (لا يمكن تجاوز الحدود القصوى من هنا)")
+            elif c in ("/stop", "/teststop"):
+                if test_stop["running"]:
+                    test_stop["stop"] = True
+                    db.execute("UPDATE targets SET paused=1, note=? WHERE id=?", ("stopped by user (group asked to stop)", test_stop.get("tid", 0))); db.commit()
+                    await reply("تم إيقاف الاختبار فوراً وإيقاف الهدف (للاستئناف: /resumetarget رقم).")
+                else:
+                    await reply("ما في اختبار شغال.")
             elif c == "/testlog":
                 rs = db.execute("SELECT * FROM testlog ORDER BY id DESC LIMIT 5").fetchall()
                 await reply("\n\n".join(f"اختبار #{r['id']} | {r['name']} | {fmt(r['ts'])}\nأُرسلت {r['sent']}/{r['requested']} | أخطاء {r['errors']} | flood {r['floods']} | إيقاف الهدف: {'نعم' if r['paused'] else 'لا'} | {r['status']}" + (f"\n{r['note']}" if r['note'] else "") for r in rs) or "ما في اختبارات بعد.")
             elif c == "/test":
                 a = t.split()
-                if len(a) != 3 or not a[1].isdigit() or not a[2].isdigit():
-                    await reply("الصيغة: /test رقم_الهدف عدد\nمثال: /test 2 5"); return
-                tid, n = int(a[1]), int(a[2])
+                if len(a) not in (2, 3, 4) or not all(x.isdigit() for x in a[1:]):
+                    await reply(f"الصيغة: /test رقم_الهدف عدد ثواني\nمثال: /test 2 5 60\nالحد الأقصى {TEST_MAX_COUNT} رسائل، وأقل فاصل {TEST_MIN_GAP} ثانية.\nإيقاف فوري: /stop (يوقف الاختبار ويوقف الهدف)\nالنتائج: /testlog"); return
+                if test_stop["running"]: await reply("في اختبار شغال. أوقفه بـ /teststop أو انتظر."); return
+                tid, n = int(a[1]), (int(a[2]) if len(a) >= 3 else eff_count())
+                gap_req = max(int(a[3]) if len(a) == 4 else eff_gap(), eff_gap())
                 tg = db.execute("SELECT * FROM targets WHERE id=?", (tid,)).fetchone()
                 if not tg: await reply("رقم الهدف غير موجود. شوف /targets"); return
                 if tg["paused"]: await reply("الهدف موقوف. استخدم /resumetarget أولاً."); return
-                if not 1 <= n <= TEST_MAX_COUNT: await reply(f"العدد من 1 إلى {TEST_MAX_COUNT}."); return
-                if db.execute("SELECT count(*) c FROM tests WHERE target_id=? AND ts>?", (tid, now() - 86400)).fetchone()["c"] >= TEST_PER_DAY:
-                    await reply(f"وصلت الحد: {TEST_PER_DAY} اختبارات باليوم لكل هدف."); return
+                if not 1 <= n <= eff_count(): await reply(f"العدد من 1 إلى {eff_count()} (غيّره بـ /testset)."); return
+                if db.execute("SELECT count(*) c FROM tests WHERE target_id=? AND ts>?", (tid, now() - 86400)).fetchone()["c"] >= eff_perday():
+                    await reply(f"وصلت الحد: {eff_perday()} اختبارات باليوم لكل هدف."); return
                 try:
                     ent = await client.get_entity(ent_ref(tg["ref"]))
                     perm = await client.get_permissions(ent, "me")
@@ -409,14 +439,17 @@ async def main():
                     await reply("ما قدرت أتحقق من الصلاحية: " + type(ex).__name__); return
                 db.execute("INSERT INTO tests VALUES(?,?)", (tid, now()))
                 lid = db.insert_id("INSERT INTO testlog(target_id,name,ts,requested) VALUES(?,?,?,?)", (tid, tg["name"], now(), n)); db.commit()
-                await reply(f"بدأ الاختبار #{lid} على {tg['name']}: {n} رسائل، كل {TEST_MIN_GAP} ثانية. يتوقف لوحده. النتيجة: /testlog")
+                await reply(f"بدأ الاختبار #{lid} على {tg['name']}: {n} رسائل، كل {gap_req} ثانية. يتوقف لوحده، أو /stop. النتيجة: /testlog")
                 async def run_test():
                     global last_sent
                     sent = errs = floods = 0; paused_ = 0; status = "انتهى"; note = ""
                     from telethon.errors import FloodWaitError
+                    gap = gap_req; test_stop["stop"] = False; test_stop["running"] = True; test_stop["tid"] = tid
                     for i in range(1, n + 1):
-                        wait = TEST_MIN_GAP - (time.time() - last_sent)
-                        if wait > 0: await asyncio.sleep(wait)
+                        while not test_stop["stop"] and gap - (time.time() - last_sent) > 0:
+                            await asyncio.sleep(1)
+                        if test_stop["stop"]:
+                            status = f"أوقفته يدوياً بعد {sent}"; break
                         try:
                             await client.send_message(ent, f"رسالة اختبار {i}/{n}")
                             last_sent = time.time(); sent += 1
@@ -426,6 +459,7 @@ async def main():
                             note = type(ex).__name__ + ": " + str(ex)[:120]
                             db.execute("UPDATE targets SET paused=1, note=? WHERE id=?", (note, tid)); paused_ = 1
                             status = f"توقف عند {i}"; break
+                    test_stop["running"] = False; test_stop["stop"] = False
                     db.execute("UPDATE testlog SET sent=?, errors=?, floods=?, paused=?, status=?, note=? WHERE id=?", (sent, errs, floods, paused_, status, note, lid)); db.commit()
                     await reply(f"{status}: أُرسلت {sent}/{n}، أخطاء {errs}، flood {floods}. التفاصيل: /testlog")
                 asyncio.create_task(run_test())
