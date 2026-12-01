@@ -19,6 +19,7 @@ MIN_GAP = int(os.environ.get("MIN_GAP_SECONDS", "30"))
 MAX_TARGETS = int(os.environ.get("MAX_TARGETS", "10"))
 GROUP_DAY_CAP = int(os.environ.get("GROUP_DAY_CAP", "3"))
 TEST_MAX_COUNT = int(os.environ.get("TEST_MAX_COUNT", "10"))
+JOIN_PER_DAY = int(os.environ.get("JOIN_PER_DAY", "5"))
 TEST_PER_DAY = int(os.environ.get("TEST_PER_DAY", "2"))
 TEST_MIN_GAP = max(MIN_GAP, int(os.environ.get("TEST_MIN_GAP_SECONDS", "30")))
 PREFIX = "#post"
@@ -80,6 +81,7 @@ CREATE TABLE IF NOT EXISTS targets(id INTEGER PRIMARY KEY AUTOINCREMENT, ref TEX
 CREATE TABLE IF NOT EXISTS sends(post_id INTEGER, target_id INTEGER, ts BIGINT);
 CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS tests(target_id INTEGER, ts BIGINT);
+CREATE TABLE IF NOT EXISTS joins(id INTEGER PRIMARY KEY AUTOINCREMENT, ts BIGINT, ref TEXT, name TEXT, result TEXT);
 CREATE TABLE IF NOT EXISTS testlog(id INTEGER PRIMARY KEY AUTOINCREMENT, target_id INTEGER, name TEXT, ts BIGINT, requested INTEGER, sent INTEGER DEFAULT 0, errors INTEGER DEFAULT 0, floods INTEGER DEFAULT 0, paused INTEGER DEFAULT 0, status TEXT DEFAULT 'running', note TEXT DEFAULT '')
 """)
 if db.pg:
@@ -119,7 +121,7 @@ HELP = ("لوحة الجدولة (الرسائل المحفوظة) 📅\n\n"
         "لهدف معين: #post>2,3 نص (بدون رقم = الأهداف الافتراضية)\n\n"
         "/list المجدولة\n/sent المنشورة\n/time رقم وقت\n/text رقم نص جديد\n"
         "/pause رقم  /resume رقم  /del رقم  /now رقم\n/pauseall  /resumeall  /status\n"
-        "/test رقم_الهدف عدد (اختبار قصير محدود، فقط بمجموعاتك كمشرف)\n/stop  /testlog\n/targets  /addtarget @اسم_أو_رقم  /deltarget رقم  /resumetarget رقم  /setdefault رقم")
+        "/test رقم_الهدف عدد (اختبار قصير محدود، فقط بمجموعاتك كمشرف)\n/stop  /testlog\n/join رابط  /joinlog\n/targets  /addtarget @اسم_أو_رقم  /deltarget رقم  /resumetarget رقم  /setdefault رقم")
 
 
 def label(r):
@@ -398,6 +400,32 @@ async def main():
                 name = getattr(e, "title", None) or getattr(e, "first_name", ref)
                 db.execute("INSERT INTO targets(ref,name,day_cap) VALUES(?,?,?)", (ref if ref.startswith("@") else str(tl_utils.get_peer_id(e)), name, GROUP_DAY_CAP)); db.commit()
                 await reply(f"تمت إضافة الهدف: {name} (سقف {GROUP_DAY_CAP} باليوم، غير افتراضي). للنشر فيه: #post>رقم_الهدف نص")
+            elif c == "/join":
+                if len(p) < 2: await reply("الصيغة: /join رابط_أو_@قناة\nمثال: /join https://t.me/+abc أو /join @channel"); return
+                ref = t.split(None, 1)[1].strip()
+                if len(ref.split()) != 1: await reply("رابط واحد فقط بكل أمر."); return
+                if db.execute("SELECT count(*) c FROM joins WHERE ts>? AND result LIKE 'ok%'", (now() - 86400,)).fetchone()["c"] >= JOIN_PER_DAY:
+                    await reply(f"وصلت الحد: {JOIN_PER_DAY} انضمامات باليوم."); return
+                try:
+                    m_inv = re.search(r"(?:t\.me|telegram\.me)/(?:\+|joinchat/)([\w-]+)", ref)
+                    if m_inv:
+                        from telethon.tl.functions.messages import ImportChatInviteRequest
+                        upd = await client(ImportChatInviteRequest(m_inv.group(1)))
+                        chats = getattr(upd, "chats", None) or []
+                        name = getattr(chats[0], "title", ref) if chats else ref
+                    else:
+                        from telethon.tl.functions.channels import JoinChannelRequest
+                        e = await client.get_entity(ent_ref(ref.replace("https://t.me/", "@").replace("http://t.me/", "@")))
+                        await client(JoinChannelRequest(e))
+                        name = getattr(e, "title", ref)
+                    db.execute("INSERT INTO joins(ts,ref,name,result) VALUES(?,?,?,?)", (now(), ref, name, "ok")); db.commit()
+                    await reply(f"تم الانضمام إلى: {name}")
+                except Exception as ex:
+                    db.execute("INSERT INTO joins(ts,ref,name,result) VALUES(?,?,?,?)", (now(), ref, "", "error " + type(ex).__name__)); db.commit()
+                    await reply("ما تم الانضمام: " + type(ex).__name__)
+            elif c == "/joinlog":
+                rs = db.execute("SELECT * FROM joins ORDER BY id DESC LIMIT 10").fetchall()
+                await reply("\n".join(f"{fmt(r['ts'])} | {r['name'] or r['ref']} | {r['result']}" for r in rs) or "ما في انضمامات بعد.")
             elif c == "/testset":
                 a = t.split()
                 if len(a) != 4 or not all(x.isdigit() for x in a[1:]):
