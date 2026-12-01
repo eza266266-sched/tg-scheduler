@@ -86,7 +86,7 @@ def paused():
     r = db.execute("SELECT v FROM settings WHERE k='paused'").fetchone()
     return bool(r and r["v"] == "1")
 def set_paused(v):
-    db.execute("INSERT OR REPLACE INTO settings VALUES('paused',?)", ("1" if v else "0",)); db.commit()
+    db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("paused", "1" if v else "0")); db.commit()
 def ent_ref(ref): return int(ref) if ref.lstrip("-").isdigit() else ref
 
 
@@ -221,7 +221,7 @@ async def login_server(port):
         return web.Response(text=PAGE % f, content_type="text/html")
 
     async def finish():
-        db.execute("INSERT OR REPLACE INTO settings VALUES('session',?)", (st["client"].session.save(),)); db.commit()
+        db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("session", st["client"].session.save())); db.commit()
         st["done"] = True
         await st["client"].disconnect()
         asyncio.get_event_loop().call_later(3, lambda: os._exit(0))
@@ -290,7 +290,7 @@ async def login_server(port):
                     pw_step["on"] = True
                     return await page(req)
             if await st["client"].is_user_authorized():
-                db.execute("INSERT OR REPLACE INTO settings VALUES('session',?)", (st["client"].session.save(),)); db.commit()
+                db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("session", st["client"].session.save())); db.commit()
                 st["done"] = True
                 await st["client"].disconnect()
                 asyncio.get_event_loop().call_later(3, lambda: os._exit(0))  # Render restarts service, now with session
