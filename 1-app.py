@@ -121,7 +121,7 @@ HELP = ("لوحة الجدولة (الرسائل المحفوظة) 📅\n\n"
         "لهدف معين: #post>2,3 نص (بدون رقم = الأهداف الافتراضية)\n\n"
         "/list المجدولة\n/sent المنشورة\n/time رقم وقت\n/text رقم نص جديد\n"
         "/pause رقم  /resume رقم  /del رقم  /now رقم\n/pauseall  /resumeall  /status\n"
-        "/test رقم_الهدف عدد (اختبار قصير محدود، فقط بمجموعاتك كمشرف)\n/stop  /testlog\n(الصق رابط t.me بالرسائل المحفوظة للانضمام)  /watchgroup رقم_هدف  /joinoff  /joindry [off]  /joinlog  /joinresume\n/targets  /addtarget @اسم_أو_رقم  /deltarget رقم  /resumetarget رقم  /setdefault رقم")
+        "/test رقم_الهدف عدد (اختبار قصير محدود، فقط بمجموعاتك كمشرف)\n/stop  /testlog\n(الصق رابط t.me بالرسائل المحفوظة للانضمام)  /watchgroup رقم_هدف|off  /joinon  /joinoff  /joindry [off]  /joinlog  /joinresume\n/targets  /addtarget @اسم_أو_رقم  /deltarget رقم  /resumetarget رقم  /setdefault رقم")
 
 
 def label(r):
@@ -148,7 +148,7 @@ async def join_links(client, refs, reply, channels_only=False):
         key = ref.lower()
         if key in seen: continue
         seen.add(key)
-        if get_set("join_dry", 0) == 1:
+        if get_set("join_dry", 0) == 1 or (channels_only and get_set("watch_real", 0) != 1):
             # DRY RUN: whole pipeline, nothing is joined, results marked simulated
             if channels_only and re.search(r"(?:\+|joinchat/)", ref): continue
             if db.execute("SELECT 1 FROM joins WHERE lower(ref)=? AND result LIKE 'simulated%'", (key,)).fetchone():
@@ -469,6 +469,9 @@ async def main():
             elif c == "/join":
                 if len(p) < 2: await reply("الصيغة: /join رابط_أو_@قناة\nأو ببساطة الصق الرابط هنا بالرسائل المحفوظة."); return
                 await join_links(client, [t.split(None, 1)[1].strip().split()[0]], reply)
+            elif c == "/watchgroup" and arg(1).lower() == "off":
+                db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("watch_chat", "0")); db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("watch_real", "0")); db.commit()
+                await reply("تم إيقاف مراقبة المجموعة.")
             elif c == "/watchgroup" and arg(1).isdigit():
                 tg = db.execute("SELECT * FROM targets WHERE id=?", (int(arg(1)),)).fetchone()
                 if not tg: await reply("رقم الهدف غير موجود. شوف /targets"); return
@@ -476,16 +479,20 @@ async def main():
                     e = await client.get_entity(ent_ref(tg["ref"]))
                     from telethon import utils as tl_utils
                     db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("watch_chat", str(tl_utils.get_peer_id(e))))
-                    db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("join_off", "0")); db.commit()
+                    db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("watch_real", "0")); db.commit()
                 except Exception as ex:
                     await reply("ما قدرت أفتح المجموعة: " + type(ex).__name__); return
-                await reply(f"تم. أراقب روابط القنوات (t.me/اسم) فقط بمجموعة: {tg['name']} وأنضم لها تلقائياً (حد {JOIN_PER_DAY}/يوم، بدون نشر). الإيقاف: /joinoff")
+                await reply(f"تم. أراقب بالخلفية روابط القنوات (t.me/اسم) بمجموعة: {tg['name']} وأسجلها بـ /joinlog كـ simulated فقط، بدون انضمام. للانضمام الفعلي (حد {JOIN_PER_DAY}/يوم): /joinon. للرجوع للتجربة: /joinoff. لإيقاف المراقبة: /watchgroup off")
             elif c == "/joindry":
                 v = 0 if arg(1).lower() == "off" else 1
                 db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("join_dry", str(v))); db.commit()
                 await reply("وضع التجربة شغال: ما في انضمام فعلي، حتى 20 رابط، النتائج بـ /joinlog (simulated). الإيقاف: /joindry off" if v else "وضع التجربة متوقف. الانضمام الفعلي يرجع (حد %d باليوم)." % JOIN_PER_DAY)
+            elif c == "/joinon":
+                if not get_set("watch_chat", 0): await reply("حدد المجموعة أولاً: /watchgroup رقم_الهدف"); return
+                db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("watch_real", "1")); db.commit()
+                await reply(f"الانضمام الفعلي شغال لروابط القنوات من المجموعة المراقبة (حد {JOIN_PER_DAY}/يوم، قناة فقط، بدون نشر). الرجوع للتجربة: /joinoff")
             elif c == "/joinoff":
-                db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("join_off", "1")); db.commit(); await reply("تم إيقاف الانضمام التلقائي.")
+                db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("watch_real", "0")); db.commit(); await reply("رجعنا للتجربة فقط (تسجيل بدون انضمام) للمجموعة المراقبة.")
             elif c == "/joinresume":
                 db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("join_halt", "0")); db.commit(); await reply("تم استئناف الانضمام.")
             elif c == "/joinlog":
@@ -610,7 +617,7 @@ async def main():
     @client.on(events.NewMessage(incoming=True))
     async def watcher(ev):
         wc = get_set("watch_chat", 0)
-        if not wc or get_set("join_off", 0) == 1 or ev.chat_id != wc:
+        if not wc or ev.chat_id != wc:
             return
         links = [l for l in LINK_RE.findall(ev.raw_text or "")]
         links = [l for l in links if not re.search(r"(?:t\.me|telegram\.me)/(?:\+|joinchat/|c$|addstickers|share|proxy|socks)", l, re.I)]
