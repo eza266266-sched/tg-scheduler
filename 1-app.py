@@ -213,19 +213,65 @@ async def login_server(port):
         if st["done"]:
             return web.Response(text=PAGE % "تم ✅ الجدولة شغالة. تقدر تسكر الصفحة.", content_type="text/html")
         if st["client"] is None:
-            return web.Response(text=PAGE % '<form method=post><button style="font-size:22px;padding:12px">ابعث الكود لتلغرام</button></form>', content_type="text/html")
+            return web.Response(text=PAGE % '<form method=post><button style="font-size:22px;padding:12px">ابعث الكود لتلغرام</button></form><p><a href="qr">أو سجل دخول بدون كود (QR)</a></p>', content_type="text/html")
         if pw_step["on"]:
             f = "كلمة سر التحقق بخطوتين:<br><form method=post><input name=pw type=password style='font-size:22px'><br><br><button style='font-size:22px'>دخول</button></form>"
         else:
             f = "اكتب الكود اللي وصلك من تلغرام:<br><form method=post><input name=code inputmode=numeric style='font-size:22px'><br><br><button style='font-size:22px'>دخول</button></form>"
         return web.Response(text=PAGE % f, content_type="text/html")
 
+    async def finish():
+        db.execute("INSERT OR REPLACE INTO settings VALUES('session',?)", (st["client"].session.save(),)); db.commit()
+        st["done"] = True
+        await st["client"].disconnect()
+        asyncio.get_event_loop().call_later(3, lambda: os._exit(0))
+
+    async def qr_task():
+        c = st["client"]
+        try:
+            while not st["done"]:
+                try:
+                    await st["qr"].wait(timeout=20)
+                    if await c.is_user_authorized():
+                        await finish()
+                    return
+                except asyncio.TimeoutError:
+                    await st["qr"].recreate()
+                except SessionPasswordNeededError:
+                    pw_step["on"] = True
+                    return
+        except Exception as e:
+            log.warning("qr task: %s", type(e).__name__)
+            st["qrerr"] = type(e).__name__
+
+    async def qr_page(req):
+        import segno
+        if st["done"]:
+            return await page(req)
+        if pw_step["on"] and st["client"] is not None:
+            return await page(req)
+        if st.get("qr") is None:
+            c = TelegramClient(StringSession(), API_ID, API_HASH)
+            await c.connect()
+            st["client"] = c
+            st["qr"] = await c.qr_login()
+            st["qrtask"] = asyncio.create_task(qr_task())
+            await asyncio.sleep(0.2)
+        url = st["qr"].url
+        svg = segno.make(url, error="m").svg_inline(scale=6, border=2)
+        body = ('<meta http-equiv=refresh content=15>'
+                '<p>الطريقة 1: من نفس التلفون، اضغط هذا الزر ثم اضغط "تأكيد" داخل تلغرام:</p>'
+                '<p><a href="%s" style="display:block;background:#2a9df4;color:#fff;padding:16px;text-align:center;border-radius:8px;text-decoration:none">فتح تلغرام وتأكيد الدخول</a></p>'
+                '<p>الطريقة 2: من جهاز ثاني: تلغرام &gt; الإعدادات &gt; الأجهزة &gt; ربط جهاز، وامسح الرمز:</p>%s'
+                '<p style="font-size:14px">الصفحة تتحدث لوحدها كل 15 ثانية. %s</p>') % (url, svg, st.get("qrerr", ""))
+        return web.Response(text=PAGE % body, content_type="text/html")
+
     async def post(req):
         if st["done"]:
             return await page(req)
         d = await req.post()
         try:
-            if st["client"] is None:
+            if st["client"] is None or (st.get("qr") is not None and not pw_step["on"] and "code" not in d and "pw" not in d):
                 st["client"] = TelegramClient(StringSession(), API_ID, API_HASH)
                 await st["client"].connect()
                 sent = await st["client"].send_code_request(PHONE)
@@ -251,6 +297,7 @@ async def login_server(port):
     app.router.add_get("/", lambda r: web.Response(text="ok"))
     app.router.add_get("/login/" + LOGIN_TOKEN, page)
     app.router.add_post("/login/" + LOGIN_TOKEN, post)
+    app.router.add_get("/login/" + LOGIN_TOKEN + "/qr", qr_page)
     runner = web.AppRunner(app); await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", port).start()
     await asyncio.Event().wait()
